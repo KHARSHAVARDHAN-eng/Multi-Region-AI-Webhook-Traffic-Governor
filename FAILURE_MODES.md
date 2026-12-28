@@ -20,7 +20,7 @@ This document catalogs the failure modes engineered into **Traffic Governor**, d
 
 ### Symptoms & Causes
 - Redis process restart, network partition, cross-AZ latency spike, or blocked Redis command exceeding `REDIS_EVAL_TIMEOUT_MS` (default `250ms`).
-- `GET /healthz` returns `503 Service Unavailable` with `"redis": {"status": "down"}` when `PING` fails within `REDIS_HEALTHCHECK_TIMEOUT_MS` (default `1000ms`).
+- `GET /healthz` returns `503 Service Unavailable` with `"status": "unhealthy"` and `"checks": {"redis": {"status": "error"}}` when `PING` fails within `REDIS_HEALTHCHECK_TIMEOUT_MS` (default `1000ms`).
 
 ### Exact Code Behavior
 - Every Redis Lua evaluation (`token_bucket`, `sliding_window`, `lease_acquire`, `lease_release`) runs inside `tokio::time::timeout(eval_timeout, ...)`. On timeout, `LiveRedisProbe::reset_connection()` drops the potentially wedged multiplexed connection handle so subsequent calls reconnect cleanly instead of piling up behind a stalled socket.

@@ -1,0 +1,61 @@
+name: traffic-governor
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: traffic-governor-redis
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory-policy
+      - noeviction
+    ports:
+      - "${REDIS_HOST_PORT:-6381}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 2s
+    restart: unless-stopped
+
+  app:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: traffic-governor:local
+    container_name: traffic-governor-app
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "${APP_PORT:-8082}:${APP_PORT:-8082}"
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: ${APP_PORT:-8082}
+      APP_REGION: ${APP_REGION:-us-east-1}
+      APP_INSTANCE_ID: ${APP_INSTANCE_ID:-traffic-governor-docker}
+      APP_ENV: ${APP_ENV:-development}
+      SHUTDOWN_TIMEOUT_SECS: ${SHUTDOWN_TIMEOUT_SECS:-15}
+      REDIS_URL: redis://redis:6379/0
+      REDIS_CONNECT_TIMEOUT_MS: ${REDIS_CONNECT_TIMEOUT_MS:-2000}
+      REDIS_HEALTHCHECK_TIMEOUT_MS: ${REDIS_HEALTHCHECK_TIMEOUT_MS:-1000}
+      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-tg}
+      RUST_LOG: ${RUST_LOG:-info,traffic_governor=info}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+    stop_signal: SIGTERM
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${APP_PORT:-8082}/healthz >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  redis_data:

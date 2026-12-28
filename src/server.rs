@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::routing::get;
+use axum::routing::{get, post};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tower_http::trace::TraceLayer;
@@ -12,22 +12,55 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+use crate::api;
 use crate::config::{AppConfig, LogFormat, TelemetryConfig};
 use crate::health;
-use crate::redis::RedisHealthProbe;
+use crate::quota::{QuotaBackend, QuotaEngine, RedisQuotaBackend, UnavailableQuotaBackend};
+use crate::redis::{LiveRedisProbe, RedisHealthProbe};
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
     pub redis: Arc<dyn RedisHealthProbe>,
+    pub quota: QuotaEngine,
     pub started_at: Instant,
 }
 
 impl AppState {
     pub fn new(config: AppConfig, redis: Arc<dyn RedisHealthProbe>) -> Self {
+        let backend: Arc<dyn QuotaBackend> =
+            Arc::new(UnavailableQuotaBackend::new("quota backend not configured"));
+        Self::with_quota_backend(config, redis, backend)
+    }
+
+    pub fn from_live_redis(config: AppConfig, probe: Arc<LiveRedisProbe>) -> Self {
+        let backend: Arc<dyn QuotaBackend> = Arc::new(RedisQuotaBackend::new(
+            Arc::clone(&probe),
+            config.redis.key_prefix.clone(),
+            config.redis.eval_timeout(),
+        ));
+        let health_probe: Arc<dyn RedisHealthProbe> = probe;
+        Self::with_quota_backend(config, health_probe, backend)
+    }
+
+    pub fn with_quota_backend(
+        config: AppConfig,
+        redis: Arc<dyn RedisHealthProbe>,
+        backend: Arc<dyn QuotaBackend>,
+    ) -> Self {
+        let quota = QuotaEngine::new(&config.quota, backend);
+        Self::with_quota_engine(config, redis, quota)
+    }
+
+    pub fn with_quota_engine(
+        config: AppConfig,
+        redis: Arc<dyn RedisHealthProbe>,
+        quota: QuotaEngine,
+    ) -> Self {
         Self {
             config: Arc::new(config),
             redis,
+            quota,
             started_at: Instant::now(),
         }
     }
@@ -36,6 +69,9 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(health::healthz))
+        .route("/v1/rules", post(api::upsert_rule).get(api::list_rules))
+        .route("/v1/rules/{id}", get(api::get_rule))
+        .route("/v1/evaluate", post(api::evaluate_quota))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

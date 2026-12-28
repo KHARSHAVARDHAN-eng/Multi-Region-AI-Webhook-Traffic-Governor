@@ -2,13 +2,20 @@
 
 Headless multi-region AI & webhook traffic governor backend written in Rust.
 
-## Phase 1 Scope
+## Implemented Scope
 
+### Phase 1
 - Cargo crate scaffolding (`traffic-governor`), multi-stage `Dockerfile`, `Makefile`, and `docker-compose.yml`
 - Non-colliding local ports (`HTTP :8082`, `Redis :6381`)
 - Typed, validated environment configuration (`AppConfig`)
 - `GET /healthz` endpoint verifying live Redis connectivity with bounded timeouts
 - Graceful `SIGTERM` / `SIGINT` shutdown draining in-flight HTTP requests
+
+### Phase 2
+- Atomic Redis Lua token-bucket and exact weighted sliding-window quota evaluation (`EVALSHA` with automatic `NOSCRIPT` `SCRIPT LOAD` fallback)
+- Bounded LRU in-memory fallback limiter (`FALLBACK_MAX_ENTRIES`, `FALLBACK_CAPACITY_RATIO_PCT`) for degraded `fail_open` execution
+- Explicit per-rule and default `fail_open` vs `fail_closed` behavior on Redis failure or timeout
+- Rule & quota HTTP API (`POST /v1/rules`, `GET /v1/rules`, `GET /v1/rules/{id}`, `POST /v1/evaluate`) with canonical SHA-256 spec hashing (`201` create, `200` idempotent replay / CAS update, `409` spec hash conflict) and deterministic `429` / `503` responses with `Retry-After` and `X-RateLimit-*` headers
 
 ## Ports
 

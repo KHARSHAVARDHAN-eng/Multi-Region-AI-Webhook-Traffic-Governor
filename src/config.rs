@@ -3,7 +3,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
@@ -16,7 +16,11 @@ pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:6381/0";
 pub const DEFAULT_REDIS_CONNECT_TIMEOUT_MS: u64 = 2_000;
 pub const DEFAULT_REDIS_HEALTHCHECK_TIMEOUT_MS: u64 = 1_000;
+pub const DEFAULT_REDIS_EVAL_TIMEOUT_MS: u64 = 250;
 pub const DEFAULT_REDIS_KEY_PREFIX: &str = "tg";
+
+pub const DEFAULT_FALLBACK_MAX_ENTRIES: usize = 10_000;
+pub const DEFAULT_FALLBACK_CAPACITY_RATIO_PCT: u8 = 100;
 
 pub const DEFAULT_LOG_LEVEL: &str = "info,traffic_governor=debug";
 
@@ -111,11 +115,47 @@ impl ServerConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureMode {
+    FailOpen,
+    FailClosed,
+}
+
+impl FromStr for FailureMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fail_open" | "fail-open" | "open" => Ok(Self::FailOpen),
+            "fail_closed" | "fail-closed" | "closed" => Ok(Self::FailClosed),
+            _ => Err("expected one of: fail_open, fail_closed".to_owned()),
+        }
+    }
+}
+
+impl fmt::Display for FailureMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FailOpen => f.write_str("fail_open"),
+            Self::FailClosed => f.write_str("fail_closed"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaConfig {
+    pub default_failure_mode: FailureMode,
+    pub fallback_max_entries: usize,
+    pub fallback_capacity_ratio_pct: u8,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct RedisConfig {
     pub url: String,
     pub connect_timeout_ms: u64,
     pub healthcheck_timeout_ms: u64,
+    pub eval_timeout_ms: u64,
     pub key_prefix: String,
 }
 
@@ -126,6 +166,10 @@ impl RedisConfig {
 
     pub fn healthcheck_timeout(&self) -> Duration {
         Duration::from_millis(self.healthcheck_timeout_ms)
+    }
+
+    pub fn eval_timeout(&self) -> Duration {
+        Duration::from_millis(self.eval_timeout_ms)
     }
 
     pub fn redacted_url(&self) -> String {
@@ -139,6 +183,7 @@ impl fmt::Debug for RedisConfig {
             .field("url", &self.redacted_url())
             .field("connect_timeout_ms", &self.connect_timeout_ms)
             .field("healthcheck_timeout_ms", &self.healthcheck_timeout_ms)
+            .field("eval_timeout_ms", &self.eval_timeout_ms)
             .field("key_prefix", &self.key_prefix)
             .finish()
     }
@@ -154,6 +199,7 @@ pub struct TelemetryConfig {
 pub struct AppConfig {
     pub server: ServerConfig,
     pub redis: RedisConfig,
+    pub quota: QuotaConfig,
     pub telemetry: TelemetryConfig,
 }
 
@@ -170,113 +216,189 @@ impl AppConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let host = read_non_empty_string(&lookup, "APP_HOST", DEFAULT_APP_HOST)?;
-        let port = read_parsed_u16(&lookup, "APP_PORT", DEFAULT_APP_PORT)?;
-        if port == 0 {
-            return Err(ConfigError::InvalidValue {
-                key: "APP_PORT",
-                value: port.to_string(),
-                reason: "port must be between 1 and 65535".to_owned(),
-            });
-        }
-
-        let region = read_identifier(
-            &lookup,
-            "APP_REGION",
-            DEFAULT_APP_REGION,
-            |c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'),
-            "region must contain only ASCII letters, digits, '-' or '_'",
-        )?;
-        let instance_id = read_identifier(
-            &lookup,
-            "APP_INSTANCE_ID",
-            DEFAULT_APP_INSTANCE_ID,
-            |c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'),
-            "instance_id must contain only ASCII letters, digits, '-', '_' or '.'",
-        )?;
-
-        let environment = match lookup("APP_ENV") {
-            Some(raw) if !raw.trim().is_empty() => {
-                Environment::from_str(&raw).map_err(|reason| ConfigError::InvalidValue {
-                    key: "APP_ENV",
-                    value: raw,
-                    reason,
-                })?
-            }
-            _ => Environment::Development,
-        };
-
-        let shutdown_timeout_secs = read_bounded_u64(
-            &lookup,
-            "SHUTDOWN_TIMEOUT_SECS",
-            DEFAULT_SHUTDOWN_TIMEOUT_SECS,
-            1,
-            300,
-        )?;
-
-        let redis_url = read_non_empty_string(&lookup, "REDIS_URL", DEFAULT_REDIS_URL)?;
-        validate_redis_url(&redis_url)?;
-
-        let connect_timeout_ms = read_bounded_u64(
-            &lookup,
-            "REDIS_CONNECT_TIMEOUT_MS",
-            DEFAULT_REDIS_CONNECT_TIMEOUT_MS,
-            1,
-            60_000,
-        )?;
-        let healthcheck_timeout_ms = read_bounded_u64(
-            &lookup,
-            "REDIS_HEALTHCHECK_TIMEOUT_MS",
-            DEFAULT_REDIS_HEALTHCHECK_TIMEOUT_MS,
-            1,
-            30_000,
-        )?;
-        let key_prefix = read_identifier(
-            &lookup,
-            "REDIS_KEY_PREFIX",
-            DEFAULT_REDIS_KEY_PREFIX,
-            |c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'),
-            "key_prefix must contain only ASCII letters, digits, '-', '_' or ':'",
-        )?;
-
-        let log_level = lookup("RUST_LOG")
-            .or_else(|| lookup("LOG_LEVEL"))
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| DEFAULT_LOG_LEVEL.to_owned());
-
-        let log_format = match lookup("LOG_FORMAT") {
-            Some(raw) if !raw.trim().is_empty() => {
-                LogFormat::from_str(&raw).map_err(|reason| ConfigError::InvalidValue {
-                    key: "LOG_FORMAT",
-                    value: raw,
-                    reason,
-                })?
-            }
-            _ => LogFormat::Pretty,
-        };
-
         Ok(Self {
-            server: ServerConfig {
-                host,
-                port,
-                region,
-                instance_id,
-                environment,
-                shutdown_timeout_secs,
-            },
-            redis: RedisConfig {
-                url: redis_url,
-                connect_timeout_ms,
-                healthcheck_timeout_ms,
-                key_prefix,
-            },
-            telemetry: TelemetryConfig {
-                log_level,
-                log_format,
-            },
+            server: parse_server_config(&lookup)?,
+            redis: parse_redis_config(&lookup)?,
+            quota: parse_quota_config(&lookup)?,
+            telemetry: parse_telemetry_config(&lookup)?,
         })
     }
+}
+
+fn parse_server_config<F>(lookup: &F) -> Result<ServerConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let host = read_non_empty_string(lookup, "APP_HOST", DEFAULT_APP_HOST)?;
+    let port = read_parsed_u16(lookup, "APP_PORT", DEFAULT_APP_PORT)?;
+    if port == 0 {
+        return Err(ConfigError::InvalidValue {
+            key: "APP_PORT",
+            value: port.to_string(),
+            reason: "port must be between 1 and 65535".to_owned(),
+        });
+    }
+
+    let region = read_identifier(
+        lookup,
+        "APP_REGION",
+        DEFAULT_APP_REGION,
+        |c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'),
+        "region must contain only ASCII letters, digits, '-' or '_'",
+    )?;
+    let instance_id = read_identifier(
+        lookup,
+        "APP_INSTANCE_ID",
+        DEFAULT_APP_INSTANCE_ID,
+        |c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'),
+        "instance_id must contain only ASCII letters, digits, '-', '_' or '.'",
+    )?;
+
+    let environment = match lookup("APP_ENV") {
+        Some(raw) if !raw.trim().is_empty() => {
+            Environment::from_str(&raw).map_err(|reason| ConfigError::InvalidValue {
+                key: "APP_ENV",
+                value: raw,
+                reason,
+            })?
+        }
+        _ => Environment::Development,
+    };
+
+    let shutdown_timeout_secs = read_bounded_u64(
+        lookup,
+        "SHUTDOWN_TIMEOUT_SECS",
+        DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+        1,
+        300,
+    )?;
+
+    Ok(ServerConfig {
+        host,
+        port,
+        region,
+        instance_id,
+        environment,
+        shutdown_timeout_secs,
+    })
+}
+
+fn parse_redis_config<F>(lookup: &F) -> Result<RedisConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let url = read_non_empty_string(lookup, "REDIS_URL", DEFAULT_REDIS_URL)?;
+    validate_redis_url(&url)?;
+
+    let connect_timeout_ms = read_bounded_u64(
+        lookup,
+        "REDIS_CONNECT_TIMEOUT_MS",
+        DEFAULT_REDIS_CONNECT_TIMEOUT_MS,
+        1,
+        60_000,
+    )?;
+    let healthcheck_timeout_ms = read_bounded_u64(
+        lookup,
+        "REDIS_HEALTHCHECK_TIMEOUT_MS",
+        DEFAULT_REDIS_HEALTHCHECK_TIMEOUT_MS,
+        1,
+        30_000,
+    )?;
+    let eval_timeout_ms = read_bounded_u64(
+        lookup,
+        "REDIS_EVAL_TIMEOUT_MS",
+        DEFAULT_REDIS_EVAL_TIMEOUT_MS,
+        10,
+        30_000,
+    )?;
+    let key_prefix = read_identifier(
+        lookup,
+        "REDIS_KEY_PREFIX",
+        DEFAULT_REDIS_KEY_PREFIX,
+        |c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'),
+        "key_prefix must contain only ASCII letters, digits, '-', '_' or ':'",
+    )?;
+
+    Ok(RedisConfig {
+        url,
+        connect_timeout_ms,
+        healthcheck_timeout_ms,
+        eval_timeout_ms,
+        key_prefix,
+    })
+}
+
+fn parse_quota_config<F>(lookup: &F) -> Result<QuotaConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let default_failure_mode = match lookup("QUOTA_DEFAULT_FAILURE_MODE") {
+        Some(raw) if !raw.trim().is_empty() => {
+            FailureMode::from_str(&raw).map_err(|reason| ConfigError::InvalidValue {
+                key: "QUOTA_DEFAULT_FAILURE_MODE",
+                value: raw,
+                reason,
+            })?
+        }
+        _ => FailureMode::FailClosed,
+    };
+
+    let fallback_max_entries_u64 = read_bounded_u64(
+        lookup,
+        "FALLBACK_MAX_ENTRIES",
+        DEFAULT_FALLBACK_MAX_ENTRIES as u64,
+        1,
+        1_000_000,
+    )?;
+    let fallback_max_entries =
+        usize::try_from(fallback_max_entries_u64).map_err(|_| ConfigError::InvalidValue {
+            key: "FALLBACK_MAX_ENTRIES",
+            value: fallback_max_entries_u64.to_string(),
+            reason: "exceeds platform usize range".to_owned(),
+        })?;
+
+    let fallback_capacity_ratio_u64 = read_bounded_u64(
+        lookup,
+        "FALLBACK_CAPACITY_RATIO_PCT",
+        u64::from(DEFAULT_FALLBACK_CAPACITY_RATIO_PCT),
+        1,
+        100,
+    )?;
+    let fallback_capacity_ratio_pct =
+        u8::try_from(fallback_capacity_ratio_u64).unwrap_or(DEFAULT_FALLBACK_CAPACITY_RATIO_PCT);
+
+    Ok(QuotaConfig {
+        default_failure_mode,
+        fallback_max_entries,
+        fallback_capacity_ratio_pct,
+    })
+}
+
+fn parse_telemetry_config<F>(lookup: &F) -> Result<TelemetryConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let log_level = lookup("RUST_LOG")
+        .or_else(|| lookup("LOG_LEVEL"))
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_LOG_LEVEL.to_owned());
+
+    let log_format = match lookup("LOG_FORMAT") {
+        Some(raw) if !raw.trim().is_empty() => {
+            LogFormat::from_str(&raw).map_err(|reason| ConfigError::InvalidValue {
+                key: "LOG_FORMAT",
+                value: raw,
+                reason,
+            })?
+        }
+        _ => LogFormat::Pretty,
+    };
+
+    Ok(TelemetryConfig {
+        log_level,
+        log_format,
+    })
 }
 
 fn read_non_empty_string<F>(
@@ -430,10 +552,59 @@ mod tests {
         assert_eq!(cfg.redis.url, "redis://127.0.0.1:6381/0");
         assert_eq!(cfg.redis.connect_timeout_ms, 2_000);
         assert_eq!(cfg.redis.healthcheck_timeout_ms, 1_000);
+        assert_eq!(cfg.redis.eval_timeout_ms, 250);
         assert_eq!(cfg.redis.key_prefix, "tg");
+
+        assert_eq!(cfg.quota.default_failure_mode, FailureMode::FailClosed);
+        assert_eq!(cfg.quota.fallback_max_entries, 10_000);
+        assert_eq!(cfg.quota.fallback_capacity_ratio_pct, 100);
 
         assert_eq!(cfg.telemetry.log_level, DEFAULT_LOG_LEVEL);
         assert_eq!(cfg.telemetry.log_format, LogFormat::Pretty);
+    }
+
+    #[test]
+    fn parses_quota_config_and_rejects_invalid_values() {
+        let vars = HashMap::from([
+            ("REDIS_EVAL_TIMEOUT_MS", "400"),
+            ("QUOTA_DEFAULT_FAILURE_MODE", "fail_open"),
+            ("FALLBACK_MAX_ENTRIES", "2048"),
+            ("FALLBACK_CAPACITY_RATIO_PCT", "50"),
+        ]);
+        let cfg = AppConfig::from_map(&vars).expect("quota config should load");
+        assert_eq!(cfg.redis.eval_timeout(), Duration::from_millis(400));
+        assert_eq!(cfg.quota.default_failure_mode, FailureMode::FailOpen);
+        assert_eq!(cfg.quota.fallback_max_entries, 2048);
+        assert_eq!(cfg.quota.fallback_capacity_ratio_pct, 50);
+
+        assert!(matches!(
+            AppConfig::from_map(&HashMap::from([("QUOTA_DEFAULT_FAILURE_MODE", "maybe")])),
+            Err(ConfigError::InvalidValue {
+                key: "QUOTA_DEFAULT_FAILURE_MODE",
+                ..
+            })
+        ));
+        assert!(matches!(
+            AppConfig::from_map(&HashMap::from([("FALLBACK_MAX_ENTRIES", "0")])),
+            Err(ConfigError::InvalidValue {
+                key: "FALLBACK_MAX_ENTRIES",
+                ..
+            })
+        ));
+        assert!(matches!(
+            AppConfig::from_map(&HashMap::from([("FALLBACK_CAPACITY_RATIO_PCT", "101")])),
+            Err(ConfigError::InvalidValue {
+                key: "FALLBACK_CAPACITY_RATIO_PCT",
+                ..
+            })
+        ));
+        assert!(matches!(
+            AppConfig::from_map(&HashMap::from([("REDIS_EVAL_TIMEOUT_MS", "5")])),
+            Err(ConfigError::InvalidValue {
+                key: "REDIS_EVAL_TIMEOUT_MS",
+                ..
+            })
+        ));
     }
 
     #[test]

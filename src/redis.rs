@@ -64,6 +64,14 @@ impl LiveRedisProbe {
         }
     }
 
+    pub(crate) async fn get_connection(&self) -> Result<ConnectionManager, RedisCheckError> {
+        self.ensure_manager().await
+    }
+
+    pub(crate) async fn reset_connection(&self) {
+        self.clear_manager().await;
+    }
+
     async fn ensure_manager(&self) -> Result<ConnectionManager, RedisCheckError> {
         {
             let guard = self.manager.read().await;

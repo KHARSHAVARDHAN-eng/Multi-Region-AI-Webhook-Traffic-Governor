@@ -21,6 +21,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         instance_id = %config.server.instance_id,
         bind_addr = %config.server.bind_addr(),
         redis_url = %config.redis.redacted_url(),
+        default_failure_mode = %config.quota.default_failure_mode,
         "Starting Traffic Governor"
     );
 
@@ -30,7 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown_timeout = config.server.shutdown_timeout();
     let bind_addr = config.server.bind_addr();
 
-    let state = AppState::new(config, redis_probe);
+    let state = AppState::from_live_redis(config, redis_probe);
     let router = build_router(state);
 
     let listener = TcpListener::bind(&bind_addr).await?;

@@ -1,0 +1,199 @@
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::header::{ETAG, IF_MATCH, RETRY_AFTER};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::quota::{
+    DecisionSource, EvaluateRequest, QuotaError, RuleStoreError, UpsertRuleRequest,
+};
+use crate::server::AppState;
+
+static HEADER_RATELIMIT_LIMIT: HeaderName = HeaderName::from_static("x-ratelimit-limit");
+static HEADER_RATELIMIT_REMAINING: HeaderName = HeaderName::from_static("x-ratelimit-remaining");
+static HEADER_RATELIMIT_RESET: HeaderName = HeaderName::from_static("x-ratelimit-reset");
+static HEADER_RATELIMIT_POLICY: HeaderName = HeaderName::from_static("x-ratelimit-policy");
+static HEADER_GOVERNOR_SOURCE: HeaderName = HeaderName::from_static("x-traffic-governor-source");
+static HEADER_GOVERNOR_DEGRADED: HeaderName =
+    HeaderName::from_static("x-traffic-governor-degraded");
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiErrorResponse {
+    pub error: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+pub async fn upsert_rule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut payload): Json<UpsertRuleRequest>,
+) -> Response {
+    if payload.expected_spec_hash.is_none()
+        && let Some(raw_if_match) = headers.get(IF_MATCH).and_then(|v| v.to_str().ok())
+    {
+        let cleaned = raw_if_match.trim().trim_matches('"').trim();
+        if !cleaned.is_empty() {
+            payload.expected_spec_hash = Some(cleaned.to_owned());
+        }
+    }
+
+    match state.quota.upsert_rule(payload) {
+        Ok(resp) => {
+            let status = if resp.created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            let mut out_headers = HeaderMap::new();
+            if let Ok(etag) = HeaderValue::from_str(&format!("\"{}\"", resp.rule.spec_hash)) {
+                out_headers.insert(ETAG, etag);
+            }
+            (status, out_headers, Json(resp)).into_response()
+        }
+        Err(err) => quota_error_response(&err),
+    }
+}
+
+pub async fn list_rules(State(state): State<AppState>) -> Response {
+    (StatusCode::OK, Json(state.quota.list_rules())).into_response()
+}
+
+pub async fn get_rule(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.quota.get_rule(&id) {
+        Ok(rule) => {
+            let mut out_headers = HeaderMap::new();
+            if let Ok(etag) = HeaderValue::from_str(&format!("\"{}\"", rule.spec_hash)) {
+                out_headers.insert(ETAG, etag);
+            }
+            (StatusCode::OK, out_headers, Json(rule)).into_response()
+        }
+        Err(err) => quota_error_response(&err),
+    }
+}
+
+pub async fn evaluate_quota(
+    State(state): State<AppState>,
+    Json(payload): Json<EvaluateRequest>,
+) -> Response {
+    match state.quota.evaluate(payload).await {
+        Ok(decision) => {
+            let status = if decision.allowed {
+                StatusCode::OK
+            } else if decision.source == DecisionSource::FailClosed {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            };
+
+            let mut out_headers = HeaderMap::new();
+            insert_header(
+                &mut out_headers,
+                &HEADER_RATELIMIT_LIMIT,
+                &decision.limit.to_string(),
+            );
+            insert_header(
+                &mut out_headers,
+                &HEADER_RATELIMIT_REMAINING,
+                &decision.remaining.to_string(),
+            );
+            insert_header(
+                &mut out_headers,
+                &HEADER_RATELIMIT_RESET,
+                &decision.reset_at_unix_secs.to_string(),
+            );
+            insert_header(
+                &mut out_headers,
+                &HEADER_RATELIMIT_POLICY,
+                &format!("{};limit={}", decision.algorithm, decision.limit),
+            );
+            insert_header(
+                &mut out_headers,
+                &HEADER_GOVERNOR_SOURCE,
+                &decision.source.to_string(),
+            );
+            insert_header(
+                &mut out_headers,
+                &HEADER_GOVERNOR_DEGRADED,
+                if decision.degraded { "true" } else { "false" },
+            );
+
+            if !decision.allowed {
+                insert_header(
+                    &mut out_headers,
+                    &RETRY_AFTER,
+                    &decision.retry_after_secs().to_string(),
+                );
+            }
+
+            (status, out_headers, Json(decision)).into_response()
+        }
+        Err(err) => quota_error_response(&err),
+    }
+}
+
+fn insert_header(headers: &mut HeaderMap, name: &HeaderName, value: &str) {
+    if let Ok(val) = HeaderValue::from_str(value) {
+        headers.insert(name.clone(), val);
+    }
+}
+
+fn quota_error_response(err: &QuotaError) -> Response {
+    match err {
+        QuotaError::Validation(val_err) => (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorResponse {
+                error: "validation_error".to_owned(),
+                message: val_err.to_string(),
+                details: None,
+            }),
+        )
+            .into_response(),
+        QuotaError::RuleNotFound(rule_id) => (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorResponse {
+                error: "rule_not_found".to_owned(),
+                message: err.to_string(),
+                details: Some(json!({ "rule_id": rule_id })),
+            }),
+        )
+            .into_response(),
+        QuotaError::Conflict(RuleStoreError::SpecHashConflict {
+            rule_id,
+            existing_spec_hash,
+            incoming_spec_hash,
+            expected_spec_hash,
+        }) => (
+            StatusCode::CONFLICT,
+            Json(ApiErrorResponse {
+                error: "spec_hash_conflict".to_owned(),
+                message: err.to_string(),
+                details: Some(json!({
+                    "rule_id": rule_id,
+                    "existing_spec_hash": existing_spec_hash,
+                    "incoming_spec_hash": incoming_spec_hash,
+                    "expected_spec_hash": expected_spec_hash,
+                })),
+            }),
+        )
+            .into_response(),
+        QuotaError::Conflict(RuleStoreError::MissingExpectedRule {
+            rule_id,
+            expected_spec_hash,
+        }) => (
+            StatusCode::CONFLICT,
+            Json(ApiErrorResponse {
+                error: "missing_expected_rule".to_owned(),
+                message: err.to_string(),
+                details: Some(json!({
+                    "rule_id": rule_id,
+                    "expected_spec_hash": expected_spec_hash,
+                })),
+            }),
+        )
+            .into_response(),
+    }
+}

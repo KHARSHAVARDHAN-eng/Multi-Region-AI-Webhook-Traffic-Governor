@@ -14,6 +14,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::api::ApiErrorResponse;
 use crate::audit::{AuditEmitter, AuditEventDraft, AuditEventKind};
 use crate::config::{ResilienceConfig, ShedStatus};
+use crate::metrics::MetricsRegistry;
 use crate::quota::{
     BackendEvalOutcome, BackendLeaseOutcome, BackendReleaseOutcome, Clock, LeaseAcquireParams,
     LeaseBackend, QuotaBackend, QuotaBackendError, RuleRecord, SystemClock,
@@ -84,6 +85,7 @@ pub struct RedisCircuitBreaker {
     inner: Arc<Mutex<BreakerInner>>,
     clock: Arc<dyn Clock>,
     audit: AuditEmitter,
+    metrics: Option<MetricsRegistry>,
 }
 
 impl RedisCircuitBreaker {
@@ -110,7 +112,14 @@ impl RedisCircuitBreaker {
             })),
             clock,
             audit,
+            metrics: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: MetricsRegistry) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     pub fn try_acquire(&self) -> Result<CircuitPermit, u64> {
@@ -181,6 +190,9 @@ impl RedisCircuitBreaker {
         };
 
         if let Some(draft) = event_draft {
+            if let Some(ref m) = self.metrics {
+                m.record_circuit_transition(CircuitState::Open, CircuitState::HalfOpen);
+            }
             self.audit.emit(draft);
         }
 
@@ -231,13 +243,16 @@ impl RedisCircuitBreaker {
         };
 
         if let Some(draft) = event_draft {
+            if let Some(ref m) = self.metrics {
+                m.record_circuit_transition(CircuitState::HalfOpen, CircuitState::Closed);
+            }
             self.audit.emit(draft);
         }
     }
 
     fn on_failure(&self, is_probe: bool, reason: &str) {
         let now_ms = self.clock.now_ms();
-        let event_draft = {
+        let (transition, event_draft) = {
             let mut guard = self
                 .inner
                 .lock()
@@ -254,18 +269,21 @@ impl RedisCircuitBreaker {
                             opened_until_ms: now_ms.saturating_add(self.open_duration_ms),
                         };
                         guard.trips_total = guard.trips_total.saturating_add(1);
-                        Some(AuditEventDraft {
-                            kind: AuditEventKind::CircuitStateChanged,
-                            rule_id: None,
-                            subject: None,
-                            lease_id: None,
-                            source: None,
-                            detail: format!(
-                                "redis circuit breaker transitioned closed -> open after {failures} consecutive failures ({reason})"
-                            ),
-                        })
+                        (
+                            Some((CircuitState::Closed, CircuitState::Open)),
+                            Some(AuditEventDraft {
+                                kind: AuditEventKind::CircuitStateChanged,
+                                rule_id: None,
+                                subject: None,
+                                lease_id: None,
+                                source: None,
+                                detail: format!(
+                                    "redis circuit breaker transitioned closed -> open after {failures} consecutive failures ({reason})"
+                                ),
+                            }),
+                        )
                     } else {
-                        None
+                        (None, None)
                     }
                 }
                 BreakerPhase::HalfOpen { .. } => {
@@ -273,16 +291,19 @@ impl RedisCircuitBreaker {
                         opened_until_ms: now_ms.saturating_add(self.open_duration_ms),
                     };
                     guard.trips_total = guard.trips_total.saturating_add(1);
-                    Some(AuditEventDraft {
-                        kind: AuditEventKind::CircuitStateChanged,
-                        rule_id: None,
-                        subject: None,
-                        lease_id: None,
-                        source: None,
-                        detail: format!(
-                            "redis circuit breaker re-opened half_open -> open on probe failure ({reason})"
-                        ),
-                    })
+                    (
+                        Some((CircuitState::HalfOpen, CircuitState::Open)),
+                        Some(AuditEventDraft {
+                            kind: AuditEventKind::CircuitStateChanged,
+                            rule_id: None,
+                            subject: None,
+                            lease_id: None,
+                            source: None,
+                            detail: format!(
+                                "redis circuit breaker re-opened half_open -> open on probe failure ({reason})"
+                            ),
+                        }),
+                    )
                 }
                 BreakerPhase::Open {
                     ref mut opened_until_ms,
@@ -291,11 +312,16 @@ impl RedisCircuitBreaker {
                         *opened_until_ms =
                             (*opened_until_ms).max(now_ms.saturating_add(self.open_duration_ms));
                     }
-                    None
+                    (None, None)
                 }
             }
         };
 
+        if let Some((from, to)) = transition
+            && let Some(ref m) = self.metrics
+        {
+            m.record_circuit_transition(from, to);
+        }
         if let Some(draft) = event_draft {
             self.audit.emit(draft);
         }
@@ -690,6 +716,7 @@ pub async fn enforce_backpressure(
     match state.backpressure.admit().await {
         Ok(_guard) => next.run(req).await,
         Err(reason) => {
+            state.metrics.record_backpressure_shed(reason);
             let snap = state.backpressure.snapshot();
             state.audit.emit(AuditEventDraft {
                 kind: AuditEventKind::BackpressureShed,

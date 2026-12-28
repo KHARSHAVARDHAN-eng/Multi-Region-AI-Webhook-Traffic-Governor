@@ -118,6 +118,7 @@ pub async fn require_api_key(State(state): State<AppState>, req: Request, next: 
         return next.run(req).await;
     }
 
+    state.metrics.record_auth_denied();
     state.audit.emit(AuditEventDraft {
         kind: AuditEventKind::AuthDenied,
         rule_id: None,

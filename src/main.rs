@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use tokio::net::TcpListener;
 use traffic_governor::{
-    AppConfig, AppState, LiveRedisProbe, build_router, init_tracing, serve_with_shutdown,
-    shutdown_signal,
+    AppConfig, AppState, LiveRedisProbe, LogRedactor, build_router, init_tracing_with_redactor,
+    serve_with_shutdown, shutdown_signal,
 };
 
 #[tokio::main]
@@ -11,7 +11,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = dotenvy::dotenv();
 
     let config = AppConfig::from_env()?;
-    init_tracing(&config.telemetry);
+    let redactor = LogRedactor::new(config.auth.api_keys.clone());
+    init_tracing_with_redactor(&config.telemetry, redactor);
 
     tracing::info!(
         service = env!("CARGO_PKG_NAME"),

@@ -9,15 +9,14 @@ use axum::routing::{get, post};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tower_http::trace::TraceLayer;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::api;
 use crate::audit::AuditEmitter;
 use crate::auth::{self, ApiKeyAuth};
-use crate::config::{AppConfig, LogFormat, TelemetryConfig};
+use crate::config::{AppConfig, TelemetryConfig};
 use crate::health;
+use crate::logging::{self, LogRedactor};
+use crate::metrics::MetricsRegistry;
 use crate::quota::{
     LeaseBackend, QuotaBackend, QuotaEngine, RedisLeaseBackend, RedisQuotaBackend, SystemClock,
     UnavailableQuotaBackend,
@@ -37,6 +36,8 @@ pub struct AppState {
     pub audit: AuditEmitter,
     pub circuit_breaker: RedisCircuitBreaker,
     pub backpressure: BackpressureController,
+    pub metrics: MetricsRegistry,
+    pub redactor: LogRedactor,
     pub started_at: Instant,
 }
 
@@ -48,6 +49,7 @@ impl AppState {
     }
 
     pub fn from_live_redis(config: AppConfig, probe: Arc<LiveRedisProbe>) -> Self {
+        let metrics = MetricsRegistry::new();
         let audit = AuditEmitter::with_redis_stream(
             &config.audit,
             config.server.region.clone(),
@@ -56,17 +58,24 @@ impl AppState {
             config.redis.key_prefix.clone(),
             config.redis.eval_timeout(),
         );
-        let circuit_breaker = RedisCircuitBreaker::new(&config.resilience, audit.clone());
-        let raw_quota: Arc<dyn QuotaBackend> = Arc::new(RedisQuotaBackend::new(
-            Arc::clone(&probe),
-            config.redis.key_prefix.clone(),
-            config.redis.eval_timeout(),
-        ));
-        let raw_lease: Arc<dyn LeaseBackend> = Arc::new(RedisLeaseBackend::new(
-            Arc::clone(&probe),
-            config.redis.key_prefix.clone(),
-            config.redis.eval_timeout(),
-        ));
+        let circuit_breaker = RedisCircuitBreaker::new(&config.resilience, audit.clone())
+            .with_metrics(metrics.clone());
+        let raw_quota: Arc<dyn QuotaBackend> = Arc::new(
+            RedisQuotaBackend::new(
+                Arc::clone(&probe),
+                config.redis.key_prefix.clone(),
+                config.redis.eval_timeout(),
+            )
+            .with_metrics(metrics.clone()),
+        );
+        let raw_lease: Arc<dyn LeaseBackend> = Arc::new(
+            RedisLeaseBackend::new(
+                Arc::clone(&probe),
+                config.redis.key_prefix.clone(),
+                config.redis.eval_timeout(),
+            )
+            .with_metrics(metrics.clone()),
+        );
 
         let quota_backend: Arc<dyn QuotaBackend> = Arc::new(CircuitBreakingQuotaBackend::new(
             raw_quota,
@@ -83,10 +92,11 @@ impl AppState {
             lease_backend,
             Arc::new(SystemClock),
         )
-        .with_audit(audit.clone());
+        .with_audit(audit.clone())
+        .with_metrics(metrics.clone());
         let health_probe: Arc<dyn RedisHealthProbe> = probe;
 
-        Self::with_components(config, health_probe, quota, audit, circuit_breaker)
+        Self::with_full_components(config, health_probe, quota, audit, circuit_breaker, metrics)
     }
 
     pub fn with_quota_backend(
@@ -94,14 +104,18 @@ impl AppState {
         redis: Arc<dyn RedisHealthProbe>,
         backend: Arc<dyn QuotaBackend>,
     ) -> Self {
+        let metrics = MetricsRegistry::new();
         let audit = AuditEmitter::in_memory(
             &config.audit,
             config.server.region.clone(),
             config.server.instance_id.clone(),
         );
-        let circuit_breaker = RedisCircuitBreaker::new(&config.resilience, audit.clone());
-        let quota = QuotaEngine::new(&config.quota, backend).with_audit(audit.clone());
-        Self::with_components(config, redis, quota, audit, circuit_breaker)
+        let circuit_breaker = RedisCircuitBreaker::new(&config.resilience, audit.clone())
+            .with_metrics(metrics.clone());
+        let quota = QuotaEngine::new(&config.quota, backend)
+            .with_audit(audit.clone())
+            .with_metrics(metrics.clone());
+        Self::with_full_components(config, redis, quota, audit, circuit_breaker, metrics)
     }
 
     pub fn with_quota_engine(
@@ -109,14 +123,18 @@ impl AppState {
         redis: Arc<dyn RedisHealthProbe>,
         quota: QuotaEngine,
     ) -> Self {
+        let metrics = MetricsRegistry::new();
         let audit = AuditEmitter::in_memory(
             &config.audit,
             config.server.region.clone(),
             config.server.instance_id.clone(),
         );
-        let circuit_breaker = RedisCircuitBreaker::new(&config.resilience, audit.clone());
-        let quota = quota.with_audit(audit.clone());
-        Self::with_components(config, redis, quota, audit, circuit_breaker)
+        let circuit_breaker = RedisCircuitBreaker::new(&config.resilience, audit.clone())
+            .with_metrics(metrics.clone());
+        let quota = quota
+            .with_audit(audit.clone())
+            .with_metrics(metrics.clone());
+        Self::with_full_components(config, redis, quota, audit, circuit_breaker, metrics)
     }
 
     pub fn with_components(
@@ -126,8 +144,23 @@ impl AppState {
         audit: AuditEmitter,
         circuit_breaker: RedisCircuitBreaker,
     ) -> Self {
+        let metrics = MetricsRegistry::new();
+        let quota = quota.with_metrics(metrics.clone());
+        let circuit_breaker = circuit_breaker.with_metrics(metrics.clone());
+        Self::with_full_components(config, redis, quota, audit, circuit_breaker, metrics)
+    }
+
+    pub fn with_full_components(
+        config: AppConfig,
+        redis: Arc<dyn RedisHealthProbe>,
+        quota: QuotaEngine,
+        audit: AuditEmitter,
+        circuit_breaker: RedisCircuitBreaker,
+        metrics: MetricsRegistry,
+    ) -> Self {
         let auth = ApiKeyAuth::from_config(&config.auth);
         let backpressure = BackpressureController::new(&config.resilience);
+        let redactor = LogRedactor::new(config.auth.api_keys.clone());
         Self {
             config: Arc::new(config),
             redis,
@@ -136,6 +169,8 @@ impl AppState {
             audit,
             circuit_breaker,
             backpressure,
+            metrics,
+            redactor,
             started_at: Instant::now(),
         }
     }
@@ -159,9 +194,25 @@ pub fn build_router(state: AppState) -> Router {
             auth::require_api_key,
         ));
 
+    let metrics_route = if state.config.telemetry.metrics_require_auth {
+        Router::new()
+            .route("/metrics", get(api::prometheus_metrics))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth::require_api_key,
+            ))
+    } else {
+        Router::new().route("/metrics", get(api::prometheus_metrics))
+    };
+
     Router::new()
         .route("/healthz", get(health::healthz))
+        .merge(metrics_route)
         .merge(protected_v1)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            logging::request_context_and_metrics,
+        ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -212,21 +263,5 @@ where
 }
 
 pub fn init_tracing(telemetry: &TelemetryConfig) {
-    let filter = EnvFilter::try_new(&telemetry.log_level)
-        .unwrap_or_else(|_| EnvFilter::new("info,traffic_governor=info"));
-
-    match telemetry.log_format {
-        LogFormat::Json => {
-            let _ = tracing_subscriber::registry()
-                .with(filter)
-                .with(tracing_subscriber::fmt::layer().json())
-                .try_init();
-        }
-        LogFormat::Pretty => {
-            let _ = tracing_subscriber::registry()
-                .with(filter)
-                .with(tracing_subscriber::fmt::layer().compact())
-                .try_init();
-        }
-    }
+    logging::init_tracing_with_redactor(telemetry, LogRedactor::default());
 }

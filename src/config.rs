@@ -277,6 +277,7 @@ impl fmt::Debug for RedisConfig {
 pub struct TelemetryConfig {
     pub log_level: String,
     pub log_format: LogFormat,
+    pub metrics_require_auth: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -625,9 +626,12 @@ where
         _ => LogFormat::Pretty,
     };
 
+    let metrics_require_auth = read_bool(lookup, "METRICS_REQUIRE_AUTH", false)?;
+
     Ok(TelemetryConfig {
         log_level,
         log_format,
+        metrics_require_auth,
     })
 }
 

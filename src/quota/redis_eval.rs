@@ -5,6 +5,7 @@ use std::time::Duration;
 use redis::aio::ConnectionManager;
 use thiserror::Error;
 
+use crate::metrics::MetricsRegistry;
 use crate::quota::lua::{
     CompiledLuaScript, LEASE_ACQUIRE_LUA, LEASE_RELEASE_LUA, SLIDING_WINDOW_LUA, TOKEN_BUCKET_LUA,
 };
@@ -155,6 +156,7 @@ pub struct RedisQuotaBackend {
     token_bucket_script: CompiledLuaScript,
     sliding_window_script: CompiledLuaScript,
     noscript_reloads: AtomicU64,
+    metrics: Option<MetricsRegistry>,
 }
 
 impl RedisQuotaBackend {
@@ -170,7 +172,14 @@ impl RedisQuotaBackend {
             token_bucket_script: CompiledLuaScript::new("token_bucket", TOKEN_BUCKET_LUA),
             sliding_window_script: CompiledLuaScript::new("sliding_window", SLIDING_WINDOW_LUA),
             noscript_reloads: AtomicU64::new(0),
+            metrics: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: MetricsRegistry) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     pub fn token_bucket_sha1(&self) -> &str {
@@ -248,6 +257,7 @@ impl RedisQuotaBackend {
                     &self.probe,
                     &self.token_bucket_script,
                     &self.noscript_reloads,
+                    self.metrics.as_ref(),
                     &keys,
                     &args,
                 )
@@ -270,6 +280,7 @@ impl RedisQuotaBackend {
                     &self.probe,
                     &self.sliding_window_script,
                     &self.noscript_reloads,
+                    self.metrics.as_ref(),
                     &keys,
                     &args,
                 )
@@ -308,6 +319,7 @@ pub struct RedisLeaseBackend {
     acquire_script: CompiledLuaScript,
     release_script: CompiledLuaScript,
     noscript_reloads: AtomicU64,
+    metrics: Option<MetricsRegistry>,
 }
 
 impl RedisLeaseBackend {
@@ -323,7 +335,14 @@ impl RedisLeaseBackend {
             acquire_script: CompiledLuaScript::new("lease_acquire", LEASE_ACQUIRE_LUA),
             release_script: CompiledLuaScript::new("lease_release", LEASE_RELEASE_LUA),
             noscript_reloads: AtomicU64::new(0),
+            metrics: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: MetricsRegistry) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     pub fn noscript_reloads(&self) -> u64 {
@@ -367,6 +386,7 @@ impl RedisLeaseBackend {
             &self.probe,
             &self.acquire_script,
             &self.noscript_reloads,
+            self.metrics.as_ref(),
             &keys,
             &args,
         )
@@ -415,6 +435,7 @@ impl RedisLeaseBackend {
             &self.probe,
             &self.release_script,
             &self.noscript_reloads,
+            self.metrics.as_ref(),
             &keys,
             &args,
         )
@@ -471,9 +492,13 @@ async fn evalsha_with_fallback(
     probe: &LiveRedisProbe,
     script: &CompiledLuaScript,
     reloads: &AtomicU64,
+    metrics: Option<&MetricsRegistry>,
     keys: &[&str],
     args: &[&str],
 ) -> Result<Vec<i64>, QuotaBackendError> {
+    if let Some(m) = metrics {
+        m.record_lua_evalsha(script.name);
+    }
     match run_evalsha(conn, &script.sha1, keys, args).await {
         Ok(values) => Ok(values),
         Err(err) if is_noscript_error(&err) => {
@@ -490,6 +515,9 @@ async fn evalsha_with_fallback(
                 .map_err(|load_err| QuotaBackendError::Unavailable(load_err.to_string()))?;
 
             reloads.fetch_add(1, Ordering::Relaxed);
+            if let Some(m) = metrics {
+                m.record_lua_noscript_reload(script.name);
+            }
 
             run_evalsha(conn, &loaded_sha, keys, args)
                 .await

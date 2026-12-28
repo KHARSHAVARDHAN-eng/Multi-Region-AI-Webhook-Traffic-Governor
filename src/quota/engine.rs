@@ -6,6 +6,7 @@ use thiserror::Error;
 
 use crate::audit::{AuditEmitter, AuditEventDraft, AuditEventKind};
 use crate::config::{FailureMode, QuotaConfig};
+use crate::metrics::MetricsRegistry;
 use crate::quota::dimensions::{MatchedWeight, RequestDimensions, resolve_subject_key};
 use crate::quota::fallback::{BoundedMemoryLeaseManager, BoundedMemoryLimiter};
 use crate::quota::model::{
@@ -61,6 +62,7 @@ pub struct QuotaEngine {
     lease_seq: Arc<AtomicU64>,
     degraded_mode: Arc<AtomicBool>,
     audit: Option<AuditEmitter>,
+    metrics: Option<MetricsRegistry>,
 }
 
 struct EvalContext {
@@ -125,12 +127,19 @@ impl QuotaEngine {
             lease_seq: Arc::new(AtomicU64::new(0)),
             degraded_mode: Arc::new(AtomicBool::new(false)),
             audit: None,
+            metrics: None,
         }
     }
 
     #[must_use]
     pub fn with_audit(mut self, audit: AuditEmitter) -> Self {
         self.audit = Some(audit);
+        self
+    }
+
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: MetricsRegistry) -> Self {
+        self.metrics = Some(metrics);
         self
     }
 
@@ -298,6 +307,10 @@ impl QuotaEngine {
             Err(err) => self.evaluate_degraded(ctx, &err),
         };
 
+        if let Some(ref m) = self.metrics {
+            m.record_quota_decision(decision.would_allow, decision.shadow, decision.source);
+        }
+
         if !decision.would_allow {
             let kind = if decision.shadow {
                 AuditEventKind::QuotaShadowWouldDeny
@@ -405,6 +418,15 @@ impl QuotaEngine {
             Err(err) => self.acquire_lease_degraded(ctx, &err),
         };
 
+        if let Some(ref m) = self.metrics {
+            m.record_lease_acquire(
+                decision.would_acquire,
+                decision.shadow,
+                decision.source,
+                decision.reclaimed_expired,
+            );
+        }
+
         self.record_lease_acquire_audit(&decision);
 
         Ok(decision)
@@ -459,7 +481,13 @@ impl QuotaEngine {
             let now_ms = self.clock.now_ms();
             let outcome = self.lease_fallback.release(trimmed, now_ms);
             if !outcome.released {
+                if let Some(ref m) = self.metrics {
+                    m.record_lease_release(false, None);
+                }
                 return Err(QuotaError::LeaseNotFound(trimmed.to_owned()));
+            }
+            if let Some(ref m) = self.metrics {
+                m.record_lease_release(true, Some(DecisionSource::MemoryFallback));
             }
             self.emit_audit(AuditEventDraft {
                 kind: AuditEventKind::LeaseReleased,
@@ -486,7 +514,14 @@ impl QuotaEngine {
         self.mark_healthy("lease_release");
 
         if !outcome.released {
+            if let Some(ref m) = self.metrics {
+                m.record_lease_release(false, None);
+            }
             return Err(QuotaError::LeaseNotFound(trimmed.to_owned()));
+        }
+
+        if let Some(ref m) = self.metrics {
+            m.record_lease_release(true, Some(DecisionSource::Redis));
         }
 
         self.emit_audit(AuditEventDraft {
@@ -516,6 +551,10 @@ impl QuotaEngine {
             error = %err,
             "Redis quota evaluation failed; applying configured failure mode"
         );
+
+        if let Some(ref m) = self.metrics {
+            m.record_fallback_activation(false, effective_failure_mode);
+        }
 
         match effective_failure_mode {
             FailureMode::FailOpen => {
@@ -619,6 +658,10 @@ impl QuotaEngine {
             error = %err,
             "Redis lease acquire failed; applying configured failure mode"
         );
+
+        if let Some(ref m) = self.metrics {
+            m.record_fallback_activation(true, failure_mode);
+        }
 
         match failure_mode {
             FailureMode::FailOpen => {

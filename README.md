@@ -27,6 +27,12 @@ Headless multi-region AI & webhook traffic governor backend written in Rust.
 - Non-blocking bounded audit/event emission (in-memory ring buffer + optional bounded Redis Stream `XADD MAXLEN ~` sink with drop/eviction accounting) exposed via `GET /v1/audit/events`
 - Consecutive-failure Redis circuit breaker (closed -> open -> half-open -> closed) and bounded in-flight/queue backpressure load shedding (`429`/`503` + `Retry-After`) exposed via `GET /v1/resilience/status`
 
+### Phase 5
+- Prometheus metrics endpoint (`GET /metrics`, Text 0.0.4, exempt from backpressure; optional auth via `METRICS_REQUIRE_AUTH`) covering quota decisions, Redis Lua `EVALSHA`/`NOSCRIPT` reloads, fallback activations, concurrency lease acquire/release/reclaim, auth `401`s, audit ring evictions/drops, circuit-breaker state/transitions, backpressure shedding, and HTTP latency histograms
+- Structured JSON logging (`LOG_FORMAT=json`) with automatic secret/token redaction (`LogRedactor` scrubbing `AUTH_API_KEYS`, `Bearer` tokens, `X-API-Key`/`Authorization` headers, `redis://`/`rediss://` passwords, and inline secret fields) plus `X-Request-Id` / `X-Correlation-Id` generation and propagation
+- Reproducible release benchmark harness (`examples/load_bench.rs`, `make bench`) and measured results in [BENCHMARKS.md](BENCHMARKS.md)
+- Operational failure-mode playbook in [FAILURE_MODES.md](FAILURE_MODES.md)
+
 ## Ports
 
 | Service | Host Port | Container Port | Notes |
@@ -44,10 +50,11 @@ make up
 make run
 ```
 
-Verify health:
+Verify health and Prometheus metrics:
 
 ```bash
 make health
+make metrics
 ```
 
 ### Full Docker Stack (Redis + App)
@@ -57,10 +64,12 @@ make up-app
 make health
 ```
 
-## Verification
+## Verification & Benchmarks
 
 ```bash
 make check
+make test-live
+make bench
 make docker-build
 ```
 

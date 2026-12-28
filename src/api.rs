@@ -1,12 +1,13 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{ETAG, IF_MATCH, RETRY_AFTER};
+use axum::http::header::{CONTENT_TYPE, ETAG, IF_MATCH, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::audit::AuditStats;
+use crate::metrics::PROMETHEUS_CONTENT_TYPE;
 use crate::quota::{
     AcquireLeaseRequest, DecisionSource, EvaluateRequest, QuotaError, RuleStoreError,
     UpsertRuleRequest,
@@ -238,6 +239,19 @@ pub async fn resilience_status(State(state): State<AppState>) -> Response {
         audit: state.audit.stats(),
     };
     (StatusCode::OK, Json(body)).into_response()
+}
+
+pub async fn prometheus_metrics(State(state): State<AppState>) -> Response {
+    let audit = state.audit.stats();
+    let cb = state.circuit_breaker.snapshot();
+    let bp = state.backpressure.snapshot();
+    let body = state.metrics.render_prometheus(&audit, &cb, &bp);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static(PROMETHEUS_CONTENT_TYPE),
+    );
+    (StatusCode::OK, headers, body).into_response()
 }
 
 #[allow(clippy::struct_excessive_bools)]

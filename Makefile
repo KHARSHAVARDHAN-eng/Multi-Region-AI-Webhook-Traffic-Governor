@@ -10,7 +10,7 @@ ifneq (,$(findstring :,$(CURDIR)))
 export CARGO_TARGET_DIR ?= $(HOME)/.cache/traffic-governor-target
 endif
 
-.PHONY: help fmt fmt-check clippy test test-live check build run docker-build up up-app down logs health
+.PHONY: help fmt fmt-check clippy test test-live bench check build run docker-build up up-app down logs health metrics
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
@@ -29,6 +29,9 @@ test: ## Run unit and integration tests
 
 test-live: ## Run all tests including live Redis integration tests
 	LIVE_REDIS_TESTS=1 REDIS_URL=$${REDIS_URL:-redis://127.0.0.1:$(REDIS_HOST_PORT)/0} cargo test -- --include-ignored
+
+bench: ## Run release load/concurrency benchmark harness against live Redis
+	REDIS_URL=$${REDIS_URL:-redis://127.0.0.1:$(REDIS_HOST_PORT)/0} cargo run --release --example load_bench
 
 check: fmt-check clippy test ## Run format check, clippy, and tests
 
@@ -55,3 +58,6 @@ logs: ## Tail Docker Compose logs
 
 health: ## Smoke-check GET /healthz
 	curl -i -fsS "http://127.0.0.1:$(APP_PORT)/healthz"
+
+metrics: ## Fetch Prometheus metrics from GET /metrics
+	curl -fsS "http://127.0.0.1:$(APP_PORT)/metrics"

@@ -3,6 +3,8 @@ pub mod audit;
 pub mod auth;
 pub mod config;
 pub mod health;
+pub mod logging;
+pub mod metrics;
 pub mod quota;
 pub mod redis;
 pub mod resilience;
@@ -19,6 +21,11 @@ pub use config::{
     QuotaConfig, RedisConfig, ResilienceConfig, ServerConfig, ShedStatus,
 };
 pub use health::{CheckStatus, DependencyCheck, HealthChecks, HealthResponse, HealthStatus};
+pub use logging::{
+    HEADER_CORRELATION_ID, HEADER_REQUEST_ID, LogRedactor, RedactingMakeWriter, RequestContext,
+    SharedBufferMakeWriter, init_tracing_with_redactor,
+};
+pub use metrics::{MetricsRegistry, PROMETHEUS_CONTENT_TYPE};
 pub use quota::{
     AcquireLeaseRequest, BackendEvalOutcome, BackendLeaseOutcome, BackendReleaseOutcome,
     BoundedMemoryLeaseManager, BoundedMemoryLimiter, Clock, CostCombination, CostWeights,

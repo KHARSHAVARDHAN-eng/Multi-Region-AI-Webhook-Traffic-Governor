@@ -1,15 +1,17 @@
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::header::{ETAG, IF_MATCH, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::audit::AuditStats;
 use crate::quota::{
     AcquireLeaseRequest, DecisionSource, EvaluateRequest, QuotaError, RuleStoreError,
     UpsertRuleRequest,
 };
+use crate::resilience::{BackpressureSnapshot, CircuitBreakerSnapshot};
 use crate::server::AppState;
 
 static HEADER_RATELIMIT_LIMIT: HeaderName = HeaderName::from_static("x-ratelimit-limit");
@@ -207,6 +209,35 @@ pub async fn release_lease(State(state): State<AppState>, Path(id): Path<String>
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => quota_error_response(&err),
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuditQuery {
+    pub limit: Option<usize>,
+}
+
+pub async fn list_audit_events(
+    State(state): State<AppState>,
+    Query(query): Query<AuditQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(100).clamp(1, 1_000);
+    (StatusCode::OK, Json(state.audit.snapshot(limit))).into_response()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResilienceStatusResponse {
+    pub circuit_breaker: CircuitBreakerSnapshot,
+    pub backpressure: BackpressureSnapshot,
+    pub audit: AuditStats,
+}
+
+pub async fn resilience_status(State(state): State<AppState>) -> Response {
+    let body = ResilienceStatusResponse {
+        circuit_breaker: state.circuit_breaker.snapshot(),
+        backpressure: state.backpressure.snapshot(),
+        audit: state.audit.stats(),
+    };
+    (StatusCode::OK, Json(body)).into_response()
 }
 
 #[allow(clippy::struct_excessive_bools)]

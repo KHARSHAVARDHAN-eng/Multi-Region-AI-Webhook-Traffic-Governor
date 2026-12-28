@@ -22,6 +22,11 @@ Headless multi-region AI & webhook traffic governor backend written in Rust.
 - Atomic concurrency/admission leases (`POST /v1/leases/acquire`, `POST /v1/leases/{id}/release`) with Redis Lua TTL expiry/reclaim and bounded in-memory `fail_open` lease fallback
 - Per-rule (`shadow_mode`) and per-request (`shadow` / `dry_run`) evaluation modes returning `200 OK` with `X-Traffic-Governor-Shadow`, `X-Traffic-Governor-Would-Allow`, and `X-Traffic-Governor-Would-Retry-After` headers without enforcing `429` rejections
 
+### Phase 4
+- Optional env-configured API-key auth middleware (`AUTH_API_KEYS` / `AUTH_API_KEY`, disabled when unset) using constant-time SHA-256 digest comparison, returning `401 Unauthorized` on missing/invalid keys while keeping `/healthz` exempt
+- Non-blocking bounded audit/event emission (in-memory ring buffer + optional bounded Redis Stream `XADD MAXLEN ~` sink with drop/eviction accounting) exposed via `GET /v1/audit/events`
+- Consecutive-failure Redis circuit breaker (closed -> open -> half-open -> closed) and bounded in-flight/queue backpressure load shedding (`429`/`503` + `Retry-After`) exposed via `GET /v1/resilience/status`
+
 ## Ports
 
 | Service | Host Port | Container Port | Notes |

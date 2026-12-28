@@ -1,9 +1,10 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 
+use crate::audit::{AuditEmitter, AuditEventDraft, AuditEventKind};
 use crate::config::{FailureMode, QuotaConfig};
 use crate::quota::dimensions::{MatchedWeight, RequestDimensions, resolve_subject_key};
 use crate::quota::fallback::{BoundedMemoryLeaseManager, BoundedMemoryLimiter};
@@ -58,6 +59,8 @@ pub struct QuotaEngine {
     clock: Arc<dyn Clock>,
     default_failure_mode: FailureMode,
     lease_seq: Arc<AtomicU64>,
+    degraded_mode: Arc<AtomicBool>,
+    audit: Option<AuditEmitter>,
 }
 
 struct EvalContext {
@@ -120,6 +123,46 @@ impl QuotaEngine {
             clock,
             default_failure_mode: config.default_failure_mode,
             lease_seq: Arc::new(AtomicU64::new(0)),
+            degraded_mode: Arc::new(AtomicBool::new(false)),
+            audit: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_audit(mut self, audit: AuditEmitter) -> Self {
+        self.audit = Some(audit);
+        self
+    }
+
+    fn emit_audit(&self, draft: AuditEventDraft) {
+        if let Some(ref emitter) = self.audit {
+            emitter.emit(draft);
+        }
+    }
+
+    fn mark_healthy(&self, context: &str) {
+        if self.degraded_mode.swap(false, Ordering::AcqRel) {
+            self.emit_audit(AuditEventDraft {
+                kind: AuditEventKind::DegradedModeRecovered,
+                rule_id: None,
+                subject: None,
+                lease_id: None,
+                source: Some(DecisionSource::Redis),
+                detail: format!("redis backend recovered during {context}"),
+            });
+        }
+    }
+
+    fn mark_degraded(&self, rule_id: &str, subject: &str, source: DecisionSource, detail: String) {
+        if !self.degraded_mode.swap(true, Ordering::AcqRel) {
+            self.emit_audit(AuditEventDraft {
+                kind: AuditEventKind::DegradedModeEntered,
+                rule_id: Some(rule_id.to_owned()),
+                subject: Some(subject.to_owned()),
+                lease_id: None,
+                source: Some(source),
+                detail,
+            });
         }
     }
 
@@ -130,12 +173,55 @@ impl QuotaEngine {
         let (spec, expected_hash) = request.into_spec_and_expected_hash()?;
         let now_ms = self.clock.now_ms();
 
-        let outcome = self.rules.upsert(spec, expected_hash.as_deref(), now_ms)?;
+        let outcome = match self.rules.upsert(spec, expected_hash.as_deref(), now_ms) {
+            Ok(out) => out,
+            Err(err) => {
+                let rule_id = match &err {
+                    RuleStoreError::SpecHashConflict { rule_id, .. }
+                    | RuleStoreError::MissingExpectedRule { rule_id, .. } => rule_id.clone(),
+                };
+                self.emit_audit(AuditEventDraft {
+                    kind: AuditEventKind::RuleConflict,
+                    rule_id: Some(rule_id),
+                    subject: None,
+                    lease_id: None,
+                    source: None,
+                    detail: err.to_string(),
+                });
+                return Err(QuotaError::Conflict(err));
+            }
+        };
 
         let (rule, created, idempotent_replay) = match outcome {
-            UpsertOutcome::Created(r) => (r, true, false),
+            UpsertOutcome::Created(r) => {
+                self.emit_audit(AuditEventDraft {
+                    kind: AuditEventKind::RuleCreated,
+                    rule_id: Some(r.id.clone()),
+                    subject: None,
+                    lease_id: None,
+                    source: None,
+                    detail: format!(
+                        "created rule version={} spec_hash={}",
+                        r.version, r.spec_hash
+                    ),
+                });
+                (r, true, false)
+            }
             UpsertOutcome::IdempotentReplay(r) => (r, false, true),
-            UpsertOutcome::Updated(r) => (r, false, false),
+            UpsertOutcome::Updated(r) => {
+                self.emit_audit(AuditEventDraft {
+                    kind: AuditEventKind::RuleUpdated,
+                    rule_id: Some(r.id.clone()),
+                    subject: None,
+                    lease_id: None,
+                    source: None,
+                    detail: format!(
+                        "updated rule version={} spec_hash={}",
+                        r.version, r.spec_hash
+                    ),
+                });
+                (r, false, false)
+            }
         };
 
         Ok(UpsertRuleResponse {
@@ -205,9 +291,31 @@ impl QuotaEngine {
         };
 
         let decision = match backend_result {
-            Ok(outcome) => build_redis_eval_decision(ctx, outcome),
+            Ok(outcome) => {
+                self.mark_healthy("quota_evaluate");
+                build_redis_eval_decision(ctx, outcome)
+            }
             Err(err) => self.evaluate_degraded(ctx, &err),
         };
+
+        if !decision.would_allow {
+            let kind = if decision.shadow {
+                AuditEventKind::QuotaShadowWouldDeny
+            } else {
+                AuditEventKind::QuotaDenied
+            };
+            self.emit_audit(AuditEventDraft {
+                kind,
+                rule_id: Some(decision.rule_id.clone()),
+                subject: Some(decision.subject.clone()),
+                lease_id: None,
+                source: Some(decision.source),
+                detail: decision
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "quota denied".to_owned()),
+            });
+        }
 
         if decision.shadow {
             tracing::info!(
@@ -283,16 +391,51 @@ impl QuotaEngine {
         };
 
         let decision = match self.lease_backend.acquire(params).await {
-            Ok(outcome) => build_lease_decision(
-                ctx,
-                outcome,
-                redis_lease_id,
-                DecisionSource::Redis,
-                false,
-                None,
-            ),
+            Ok(outcome) => {
+                self.mark_healthy("lease_acquire");
+                build_lease_decision(
+                    ctx,
+                    outcome,
+                    redis_lease_id,
+                    DecisionSource::Redis,
+                    false,
+                    None,
+                )
+            }
             Err(err) => self.acquire_lease_degraded(ctx, &err),
         };
+
+        self.record_lease_acquire_audit(&decision);
+
+        Ok(decision)
+    }
+
+    fn record_lease_acquire_audit(&self, decision: &LeaseDecision) {
+        if decision.would_acquire && !decision.shadow {
+            self.emit_audit(AuditEventDraft {
+                kind: AuditEventKind::LeaseAcquired,
+                rule_id: Some(decision.rule_id.clone()),
+                subject: Some(decision.subject.clone()),
+                lease_id: decision.lease_id.clone(),
+                source: Some(decision.source),
+                detail: format!(
+                    "acquired lease cost={} in_flight={}/{} ttl_ms={}",
+                    decision.cost, decision.in_flight, decision.max_concurrency, decision.ttl_ms
+                ),
+            });
+        } else if !decision.would_acquire {
+            self.emit_audit(AuditEventDraft {
+                kind: AuditEventKind::LeaseDenied,
+                rule_id: Some(decision.rule_id.clone()),
+                subject: Some(decision.subject.clone()),
+                lease_id: None,
+                source: Some(decision.source),
+                detail: decision
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "lease denied".to_owned()),
+            });
+        }
 
         if decision.shadow {
             tracing::info!(
@@ -306,8 +449,6 @@ impl QuotaEngine {
                 "Shadow/dry-run lease evaluation recorded"
             );
         }
-
-        Ok(decision)
     }
 
     pub async fn release_lease(&self, lease_id: &str) -> Result<ReleaseLeaseResponse, QuotaError> {
@@ -320,6 +461,14 @@ impl QuotaEngine {
             if !outcome.released {
                 return Err(QuotaError::LeaseNotFound(trimmed.to_owned()));
             }
+            self.emit_audit(AuditEventDraft {
+                kind: AuditEventKind::LeaseReleased,
+                rule_id: None,
+                subject: None,
+                lease_id: Some(trimmed.to_owned()),
+                source: Some(DecisionSource::MemoryFallback),
+                detail: format!("released fallback lease; in_flight={}", outcome.in_flight),
+            });
             return Ok(ReleaseLeaseResponse {
                 lease_id: trimmed.to_owned(),
                 released: true,
@@ -334,9 +483,20 @@ impl QuotaEngine {
             .await
             .map_err(|err| QuotaError::BackendUnavailable(err.to_string()))?;
 
+        self.mark_healthy("lease_release");
+
         if !outcome.released {
             return Err(QuotaError::LeaseNotFound(trimmed.to_owned()));
         }
+
+        self.emit_audit(AuditEventDraft {
+            kind: AuditEventKind::LeaseReleased,
+            rule_id: None,
+            subject: None,
+            lease_id: Some(trimmed.to_owned()),
+            source: Some(DecisionSource::Redis),
+            detail: format!("released redis lease; in_flight={}", outcome.in_flight),
+        });
 
         Ok(ReleaseLeaseResponse {
             lease_id: trimmed.to_owned(),
@@ -359,6 +519,12 @@ impl QuotaEngine {
 
         match effective_failure_mode {
             FailureMode::FailOpen => {
+                self.mark_degraded(
+                    &ctx.rule.id,
+                    &ctx.subject,
+                    DecisionSource::MemoryFallback,
+                    format!("entered degraded fail_open mode: {err}"),
+                );
                 let fb = self.fallback.evaluate_with_options(
                     &ctx.rule,
                     &ctx.subject,
@@ -401,7 +567,16 @@ impl QuotaEngine {
                 }
             }
             FailureMode::FailClosed => {
-                let retry_after_ms = 1_000;
+                self.mark_degraded(
+                    &ctx.rule.id,
+                    &ctx.subject,
+                    DecisionSource::FailClosed,
+                    format!("entered degraded fail_closed mode: {err}"),
+                );
+                let retry_after_ms = match err {
+                    QuotaBackendError::CircuitOpen { retry_after_ms } => (*retry_after_ms).max(1),
+                    _ => 1_000,
+                };
                 let reset_at_unix_secs = now_ms.saturating_add(retry_after_ms).div_ceil(1_000);
                 let rule_limit = ctx.rule.limit();
                 let algorithm = ctx.rule.algorithm.kind_name().to_owned();
@@ -447,6 +622,12 @@ impl QuotaEngine {
 
         match failure_mode {
             FailureMode::FailOpen => {
+                self.mark_degraded(
+                    &ctx.rule.id,
+                    &ctx.subject,
+                    DecisionSource::MemoryFallback,
+                    format!("entered degraded fail_open lease mode: {err}"),
+                );
                 let fallback_id = self.next_lease_id("lse_m", &ctx.rule.id, &ctx.subject);
                 let params = LeaseAcquireParams {
                     rule: &ctx.rule,
@@ -475,13 +656,23 @@ impl QuotaEngine {
                 )
             }
             FailureMode::FailClosed => {
+                self.mark_degraded(
+                    &ctx.rule.id,
+                    &ctx.subject,
+                    DecisionSource::FailClosed,
+                    format!("entered degraded fail_closed lease mode: {err}"),
+                );
+                let retry_after_ms = match err {
+                    QuotaBackendError::CircuitOpen { retry_after_ms } => (*retry_after_ms).max(1),
+                    _ => 1_000,
+                };
                 let outcome = BackendLeaseOutcome {
                     acquired: false,
                     max_concurrency: ctx.max_concurrency,
                     in_flight: 0,
                     remaining: 0,
                     expires_at_ms: 0,
-                    retry_after_ms: 1_000,
+                    retry_after_ms,
                     reclaimed_expired: 0,
                     now_ms,
                 };

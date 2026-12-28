@@ -15,6 +15,8 @@ use crate::redis::{BoxFuture, LiveRedisProbe};
 pub enum QuotaBackendError {
     #[error("quota backend timed out after {timeout_ms}ms")]
     Timeout { timeout_ms: u64 },
+    #[error("quota backend circuit breaker is open (retry after {retry_after_ms}ms)")]
+    CircuitOpen { retry_after_ms: u64 },
     #[error("quota backend unavailable: {0}")]
     Unavailable(String),
     #[error("invalid response from quota backend: {0}")]

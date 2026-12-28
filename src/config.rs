@@ -22,6 +22,19 @@ pub const DEFAULT_REDIS_KEY_PREFIX: &str = "tg";
 pub const DEFAULT_FALLBACK_MAX_ENTRIES: usize = 10_000;
 pub const DEFAULT_FALLBACK_CAPACITY_RATIO_PCT: u8 = 100;
 
+pub const DEFAULT_AUDIT_RING_CAPACITY: usize = 1_024;
+pub const DEFAULT_AUDIT_CHANNEL_CAPACITY: usize = 1_024;
+pub const DEFAULT_AUDIT_REDIS_STREAM_MAXLEN: usize = 10_000;
+
+pub const DEFAULT_CB_FAILURE_THRESHOLD: u32 = 5;
+pub const DEFAULT_CB_OPEN_DURATION_MS: u64 = 5_000;
+pub const DEFAULT_CB_HALF_OPEN_MAX_PROBES: u32 = 1;
+pub const DEFAULT_CB_HALF_OPEN_SUCCESS_THRESHOLD: u32 = 2;
+
+pub const DEFAULT_BP_MAX_IN_FLIGHT: usize = 256;
+pub const DEFAULT_BP_MAX_QUEUE_DEPTH: usize = 64;
+pub const DEFAULT_BP_QUEUE_TIMEOUT_MS: u64 = 200;
+
 pub const DEFAULT_LOG_LEVEL: &str = "info,traffic_governor=debug";
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -150,6 +163,77 @@ pub struct QuotaConfig {
     pub fallback_capacity_ratio_pct: u8,
 }
 
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct AuthConfig {
+    pub api_keys: Vec<String>,
+}
+
+impl AuthConfig {
+    pub fn is_enabled(&self) -> bool {
+        !self.api_keys.is_empty()
+    }
+}
+
+impl fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("enabled", &self.is_enabled())
+            .field("key_count", &self.api_keys.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditConfig {
+    pub ring_capacity: usize,
+    pub channel_capacity: usize,
+    pub redis_stream_enabled: bool,
+    pub redis_stream_maxlen: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShedStatus {
+    TooManyRequests,
+    ServiceUnavailable,
+}
+
+impl FromStr for ShedStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "429" | "too_many_requests" => Ok(Self::TooManyRequests),
+            "503" | "service_unavailable" => Ok(Self::ServiceUnavailable),
+            _ => {
+                Err("expected one of: 429, 503, too_many_requests, service_unavailable".to_owned())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResilienceConfig {
+    pub cb_failure_threshold: u32,
+    pub cb_open_duration_ms: u64,
+    pub cb_half_open_max_probes: u32,
+    pub cb_half_open_success_threshold: u32,
+    pub bp_max_in_flight: usize,
+    pub bp_max_queue_depth: usize,
+    pub bp_queue_timeout_ms: u64,
+    pub bp_shed_status: ShedStatus,
+}
+
+impl ResilienceConfig {
+    pub fn cb_open_duration(&self) -> Duration {
+        Duration::from_millis(self.cb_open_duration_ms)
+    }
+
+    pub fn bp_queue_timeout(&self) -> Duration {
+        Duration::from_millis(self.bp_queue_timeout_ms)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct RedisConfig {
     pub url: String,
@@ -200,6 +284,9 @@ pub struct AppConfig {
     pub server: ServerConfig,
     pub redis: RedisConfig,
     pub quota: QuotaConfig,
+    pub auth: AuthConfig,
+    pub audit: AuditConfig,
+    pub resilience: ResilienceConfig,
     pub telemetry: TelemetryConfig,
 }
 
@@ -220,6 +307,9 @@ impl AppConfig {
             server: parse_server_config(&lookup)?,
             redis: parse_redis_config(&lookup)?,
             quota: parse_quota_config(&lookup)?,
+            auth: parse_auth_config(&lookup)?,
+            audit: parse_audit_config(&lookup)?,
+            resilience: parse_resilience_config(&lookup)?,
             telemetry: parse_telemetry_config(&lookup)?,
         })
     }
@@ -374,6 +464,146 @@ where
     })
 }
 
+fn parse_auth_config<F>(lookup: &F) -> Result<AuthConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw = lookup("AUTH_API_KEYS").or_else(|| lookup("AUTH_API_KEY"));
+    let Some(raw_val) = raw else {
+        return Ok(AuthConfig::default());
+    };
+
+    let mut api_keys = Vec::new();
+    for piece in raw_val.split(',') {
+        let trimmed = piece.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+            return Err(ConfigError::InvalidValue {
+                key: "AUTH_API_KEYS",
+                value: "<redacted>".to_owned(),
+                reason: "each API key must be 1..=256 characters with no control characters"
+                    .to_owned(),
+            });
+        }
+        api_keys.push(trimmed.to_owned());
+    }
+
+    Ok(AuthConfig { api_keys })
+}
+
+fn parse_audit_config<F>(lookup: &F) -> Result<AuditConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let ring_capacity = read_bounded_usize(
+        lookup,
+        "AUDIT_RING_CAPACITY",
+        DEFAULT_AUDIT_RING_CAPACITY,
+        1,
+        100_000,
+    )?;
+    let channel_capacity = read_bounded_usize(
+        lookup,
+        "AUDIT_CHANNEL_CAPACITY",
+        DEFAULT_AUDIT_CHANNEL_CAPACITY,
+        1,
+        100_000,
+    )?;
+    let redis_stream_enabled = read_bool(lookup, "AUDIT_REDIS_STREAM_ENABLED", false)?;
+    let redis_stream_maxlen = read_bounded_usize(
+        lookup,
+        "AUDIT_REDIS_STREAM_MAXLEN",
+        DEFAULT_AUDIT_REDIS_STREAM_MAXLEN,
+        10,
+        1_000_000,
+    )?;
+
+    Ok(AuditConfig {
+        ring_capacity,
+        channel_capacity,
+        redis_stream_enabled,
+        redis_stream_maxlen,
+    })
+}
+
+fn parse_resilience_config<F>(lookup: &F) -> Result<ResilienceConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let cb_failure_threshold = read_bounded_u32(
+        lookup,
+        "CB_FAILURE_THRESHOLD",
+        DEFAULT_CB_FAILURE_THRESHOLD,
+        1,
+        1_000,
+    )?;
+    let cb_open_duration_ms = read_bounded_u64(
+        lookup,
+        "CB_OPEN_DURATION_MS",
+        DEFAULT_CB_OPEN_DURATION_MS,
+        50,
+        300_000,
+    )?;
+    let cb_half_open_max_probes = read_bounded_u32(
+        lookup,
+        "CB_HALF_OPEN_MAX_PROBES",
+        DEFAULT_CB_HALF_OPEN_MAX_PROBES,
+        1,
+        100,
+    )?;
+    let cb_half_open_success_threshold = read_bounded_u32(
+        lookup,
+        "CB_HALF_OPEN_SUCCESS_THRESHOLD",
+        DEFAULT_CB_HALF_OPEN_SUCCESS_THRESHOLD,
+        1,
+        100,
+    )?;
+    let bp_max_in_flight = read_bounded_usize(
+        lookup,
+        "BP_MAX_IN_FLIGHT",
+        DEFAULT_BP_MAX_IN_FLIGHT,
+        1,
+        100_000,
+    )?;
+    let bp_max_queue_depth = read_bounded_usize(
+        lookup,
+        "BP_MAX_QUEUE_DEPTH",
+        DEFAULT_BP_MAX_QUEUE_DEPTH,
+        0,
+        100_000,
+    )?;
+    let bp_queue_timeout_ms = read_bounded_u64(
+        lookup,
+        "BP_QUEUE_TIMEOUT_MS",
+        DEFAULT_BP_QUEUE_TIMEOUT_MS,
+        1,
+        60_000,
+    )?;
+    let bp_shed_status = match lookup("BP_SHED_STATUS") {
+        Some(raw) if !raw.trim().is_empty() => {
+            ShedStatus::from_str(&raw).map_err(|reason| ConfigError::InvalidValue {
+                key: "BP_SHED_STATUS",
+                value: raw,
+                reason,
+            })?
+        }
+        _ => ShedStatus::ServiceUnavailable,
+    };
+
+    Ok(ResilienceConfig {
+        cb_failure_threshold,
+        cb_open_duration_ms,
+        cb_half_open_max_probes,
+        cb_half_open_success_threshold,
+        bp_max_in_flight,
+        bp_max_queue_depth,
+        bp_queue_timeout_ms,
+        bp_shed_status,
+    })
+}
+
 fn parse_telemetry_config<F>(lookup: &F) -> Result<TelemetryConfig, ConfigError>
 where
     F: Fn(&str) -> Option<String>,
@@ -499,6 +729,67 @@ where
     Ok(parsed)
 }
 
+fn read_bounded_u32<F>(
+    lookup: &F,
+    key: &'static str,
+    default: u32,
+    min: u32,
+    max: u32,
+) -> Result<u32, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let val = read_bounded_u64(
+        lookup,
+        key,
+        u64::from(default),
+        u64::from(min),
+        u64::from(max),
+    )?;
+    u32::try_from(val).map_err(|_| ConfigError::InvalidValue {
+        key,
+        value: val.to_string(),
+        reason: "exceeds u32 range".to_owned(),
+    })
+}
+
+fn read_bounded_usize<F>(
+    lookup: &F,
+    key: &'static str,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let val = read_bounded_u64(lookup, key, default as u64, min as u64, max as u64)?;
+    usize::try_from(val).map_err(|_| ConfigError::InvalidValue {
+        key,
+        value: val.to_string(),
+        reason: "exceeds platform usize range".to_owned(),
+    })
+}
+
+fn read_bool<F>(lookup: &F, key: &'static str, default: bool) -> Result<bool, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match lookup(key) {
+        None => Ok(default),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" => Ok(default),
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(ConfigError::InvalidValue {
+                key,
+                value: raw,
+                reason: "expected boolean (true/false/1/0)".to_owned(),
+            }),
+        },
+    }
+}
+
 fn validate_redis_url(raw: &str) -> Result<(), ConfigError> {
     let parsed = Url::parse(raw).map_err(|err| ConfigError::InvalidRedisUrl {
         reason: err.to_string(),
@@ -605,6 +896,48 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn parses_auth_audit_and_resilience_config_and_redacts_keys() {
+        let defaults = AppConfig::from_map(&HashMap::new()).expect("defaults");
+        assert!(!defaults.auth.is_enabled());
+        assert_eq!(defaults.audit.ring_capacity, DEFAULT_AUDIT_RING_CAPACITY);
+        assert!(!defaults.audit.redis_stream_enabled);
+        assert_eq!(defaults.resilience.cb_failure_threshold, 5);
+        assert_eq!(
+            defaults.resilience.bp_shed_status,
+            ShedStatus::ServiceUnavailable
+        );
+
+        let custom = AppConfig::from_map(&HashMap::from([
+            ("AUTH_API_KEYS", "key-alpha, key-beta"),
+            ("AUDIT_RING_CAPACITY", "128"),
+            ("AUDIT_CHANNEL_CAPACITY", "64"),
+            ("AUDIT_REDIS_STREAM_ENABLED", "true"),
+            ("AUDIT_REDIS_STREAM_MAXLEN", "500"),
+            ("CB_FAILURE_THRESHOLD", "3"),
+            ("CB_OPEN_DURATION_MS", "2500"),
+            ("CB_HALF_OPEN_MAX_PROBES", "2"),
+            ("CB_HALF_OPEN_SUCCESS_THRESHOLD", "1"),
+            ("BP_MAX_IN_FLIGHT", "32"),
+            ("BP_MAX_QUEUE_DEPTH", "16"),
+            ("BP_QUEUE_TIMEOUT_MS", "100"),
+            ("BP_SHED_STATUS", "429"),
+        ]))
+        .expect("custom phase 4 config");
+
+        assert!(custom.auth.is_enabled());
+        assert_eq!(custom.auth.api_keys.len(), 2);
+        let dbg = format!("{:?}", custom.auth);
+        assert!(!dbg.contains("key-alpha") && !dbg.contains("key-beta"));
+        assert_eq!(custom.audit.ring_capacity, 128);
+        assert!(custom.audit.redis_stream_enabled);
+        assert_eq!(custom.resilience.cb_failure_threshold, 3);
+        assert_eq!(
+            custom.resilience.bp_shed_status,
+            ShedStatus::TooManyRequests
+        );
     }
 
     #[test]

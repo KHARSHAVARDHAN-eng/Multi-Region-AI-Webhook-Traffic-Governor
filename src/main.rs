@@ -22,6 +22,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bind_addr = %config.server.bind_addr(),
         redis_url = %config.redis.redacted_url(),
         default_failure_mode = %config.quota.default_failure_mode,
+        auth_enabled = config.auth.is_enabled(),
+        audit_redis_stream = config.audit.redis_stream_enabled,
         "Starting Traffic Governor"
     );
 

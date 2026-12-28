@@ -114,6 +114,12 @@ impl RuleStore {
                         effective_failure_mode: spec
                             .effective_failure_mode(self.default_failure_mode),
                         description: spec.description,
+                        dimensions: spec.dimensions,
+                        key_strategy: spec.key_strategy,
+                        cost_weights: spec.cost_weights,
+                        shadow_mode: spec.shadow_mode,
+                        max_concurrency: spec.max_concurrency,
+                        default_lease_ttl_ms: spec.default_lease_ttl_ms,
                         created_at_ms: existing.created_at_ms,
                         updated_at_ms: now_ms,
                     };
@@ -148,16 +154,16 @@ mod tests {
     use crate::quota::model::QuotaAlgorithm;
 
     fn sample_spec(capacity: u64) -> RuleSpec {
-        RuleSpec {
-            id: "webhooks-global".to_owned(),
-            algorithm: QuotaAlgorithm::TokenBucket {
+        let mut spec = RuleSpec::simple(
+            "webhooks-global",
+            QuotaAlgorithm::TokenBucket {
                 capacity,
                 refill_tokens: 10,
                 refill_interval_ms: 1_000,
             },
-            failure_mode: None,
-            description: Some("Webhook limiter".to_owned()),
-        }
+        );
+        spec.description = Some("Webhook limiter".to_owned());
+        spec
     }
 
     #[test]

@@ -17,6 +17,11 @@ Headless multi-region AI & webhook traffic governor backend written in Rust.
 - Explicit per-rule and default `fail_open` vs `fail_closed` behavior on Redis failure or timeout
 - Rule & quota HTTP API (`POST /v1/rules`, `GET /v1/rules`, `GET /v1/rules/{id}`, `POST /v1/evaluate`) with canonical SHA-256 spec hashing (`201` create, `200` idempotent replay / CAS update, `409` spec hash conflict) and deterministic `429` / `503` responses with `Retry-After` and `X-RateLimit-*` headers
 
+### Phase 3
+- Multi-dimensional quota keys and cost weights across `tenant`, `api_key`, `ip`, `route`, and `webhook_event_type` with canonical `composite` vs ordered `first_present` key strategies and deterministic weight combination (`highest_precedence`, `max`, `sum`, `multiply`)
+- Atomic concurrency/admission leases (`POST /v1/leases/acquire`, `POST /v1/leases/{id}/release`) with Redis Lua TTL expiry/reclaim and bounded in-memory `fail_open` lease fallback
+- Per-rule (`shadow_mode`) and per-request (`shadow` / `dry_run`) evaluation modes returning `200 OK` with `X-Traffic-Governor-Shadow`, `X-Traffic-Governor-Would-Allow`, and `X-Traffic-Governor-Would-Retry-After` headers without enforcing `429` rejections
+
 ## Ports
 
 | Service | Host Port | Container Port | Notes |

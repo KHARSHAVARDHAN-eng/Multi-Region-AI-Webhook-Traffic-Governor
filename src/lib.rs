@@ -13,11 +13,14 @@ pub use config::{
 };
 pub use health::{CheckStatus, DependencyCheck, HealthChecks, HealthResponse, HealthStatus};
 pub use quota::{
-    BackendEvalOutcome, BoundedMemoryLimiter, Clock, DecisionSource, EvaluateDecision,
-    EvaluateRequest, ListRulesResponse, QuotaAlgorithm, QuotaBackend, QuotaBackendError,
-    QuotaEngine, QuotaError, RedisQuotaBackend, RuleRecord, RuleSpec, RuleStore, RuleStoreError,
-    SystemClock, UnavailableQuotaBackend, UpsertOutcome, UpsertRuleRequest, UpsertRuleResponse,
-    ValidationError,
+    AcquireLeaseRequest, BackendEvalOutcome, BackendLeaseOutcome, BackendReleaseOutcome,
+    BoundedMemoryLeaseManager, BoundedMemoryLimiter, Clock, CostCombination, CostWeights,
+    DecisionSource, DimensionKey, EvaluateDecision, EvaluateRequest, KeyStrategy,
+    LeaseAcquireParams, LeaseBackend, LeaseDecision, ListRulesResponse, MatchedWeight,
+    QuotaAlgorithm, QuotaBackend, QuotaBackendError, QuotaEngine, QuotaError, RedisLeaseBackend,
+    RedisQuotaBackend, ReleaseLeaseResponse, RequestDimensions, RuleRecord, RuleSpec, RuleStore,
+    RuleStoreError, SystemClock, UnavailableLeaseBackend, UnavailableQuotaBackend, UpsertOutcome,
+    UpsertRuleRequest, UpsertRuleResponse, ValidationError,
 };
 pub use redis::{LiveRedisProbe, RedisCheckError, RedisHealthProbe};
 pub use server::{AppState, build_router, init_tracing, serve_with_shutdown};

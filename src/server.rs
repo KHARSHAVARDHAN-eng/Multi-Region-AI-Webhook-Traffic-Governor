@@ -15,7 +15,10 @@ use tracing_subscriber::util::SubscriberInitExt;
 use crate::api;
 use crate::config::{AppConfig, LogFormat, TelemetryConfig};
 use crate::health;
-use crate::quota::{QuotaBackend, QuotaEngine, RedisQuotaBackend, UnavailableQuotaBackend};
+use crate::quota::{
+    LeaseBackend, QuotaBackend, QuotaEngine, RedisLeaseBackend, RedisQuotaBackend, SystemClock,
+    UnavailableQuotaBackend,
+};
 use crate::redis::{LiveRedisProbe, RedisHealthProbe};
 
 #[derive(Clone)]
@@ -39,8 +42,19 @@ impl AppState {
             config.redis.key_prefix.clone(),
             config.redis.eval_timeout(),
         ));
+        let lease_backend: Arc<dyn LeaseBackend> = Arc::new(RedisLeaseBackend::new(
+            Arc::clone(&probe),
+            config.redis.key_prefix.clone(),
+            config.redis.eval_timeout(),
+        ));
+        let quota = QuotaEngine::with_backends(
+            &config.quota,
+            backend,
+            lease_backend,
+            Arc::new(SystemClock),
+        );
         let health_probe: Arc<dyn RedisHealthProbe> = probe;
-        Self::with_quota_backend(config, health_probe, backend)
+        Self::with_quota_engine(config, health_probe, quota)
     }
 
     pub fn with_quota_backend(
@@ -72,6 +86,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/rules", post(api::upsert_rule).get(api::list_rules))
         .route("/v1/rules/{id}", get(api::get_rule))
         .route("/v1/evaluate", post(api::evaluate_quota))
+        .route("/v1/leases/acquire", post(api::acquire_lease))
+        .route("/v1/leases/{id}/release", post(api::release_lease))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::quota::{
-    DecisionSource, EvaluateRequest, QuotaError, RuleStoreError, UpsertRuleRequest,
+    AcquireLeaseRequest, DecisionSource, EvaluateRequest, QuotaError, RuleStoreError,
+    UpsertRuleRequest,
 };
 use crate::server::AppState;
 
@@ -15,9 +16,24 @@ static HEADER_RATELIMIT_LIMIT: HeaderName = HeaderName::from_static("x-ratelimit
 static HEADER_RATELIMIT_REMAINING: HeaderName = HeaderName::from_static("x-ratelimit-remaining");
 static HEADER_RATELIMIT_RESET: HeaderName = HeaderName::from_static("x-ratelimit-reset");
 static HEADER_RATELIMIT_POLICY: HeaderName = HeaderName::from_static("x-ratelimit-policy");
+
+static HEADER_CONCURRENCY_LIMIT: HeaderName = HeaderName::from_static("x-concurrency-limit");
+static HEADER_CONCURRENCY_INFLIGHT: HeaderName = HeaderName::from_static("x-concurrency-inflight");
+static HEADER_CONCURRENCY_REMAINING: HeaderName =
+    HeaderName::from_static("x-concurrency-remaining");
+static HEADER_LEASE_ID: HeaderName = HeaderName::from_static("x-lease-id");
+static HEADER_LEASE_EXPIRES_AT: HeaderName = HeaderName::from_static("x-lease-expires-at");
+
 static HEADER_GOVERNOR_SOURCE: HeaderName = HeaderName::from_static("x-traffic-governor-source");
 static HEADER_GOVERNOR_DEGRADED: HeaderName =
     HeaderName::from_static("x-traffic-governor-degraded");
+static HEADER_GOVERNOR_SHADOW: HeaderName = HeaderName::from_static("x-traffic-governor-shadow");
+static HEADER_GOVERNOR_ENFORCED: HeaderName =
+    HeaderName::from_static("x-traffic-governor-enforced");
+static HEADER_GOVERNOR_WOULD_ALLOW: HeaderName =
+    HeaderName::from_static("x-traffic-governor-would-allow");
+static HEADER_GOVERNOR_WOULD_RETRY_AFTER: HeaderName =
+    HeaderName::from_static("x-traffic-governor-would-retry-after");
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiErrorResponse {
@@ -81,7 +97,7 @@ pub async fn evaluate_quota(
 ) -> Response {
     match state.quota.evaluate(payload).await {
         Ok(decision) => {
-            let status = if decision.allowed {
+            let status = if decision.shadow || decision.allowed {
                 StatusCode::OK
             } else if decision.source == DecisionSource::FailClosed {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -110,28 +126,133 @@ pub async fn evaluate_quota(
                 &HEADER_RATELIMIT_POLICY,
                 &format!("{};limit={}", decision.algorithm, decision.limit),
             );
-            insert_header(
+            attach_governor_headers(
                 &mut out_headers,
-                &HEADER_GOVERNOR_SOURCE,
-                &decision.source.to_string(),
+                GovernorHeaderMeta {
+                    source: decision.source,
+                    degraded: decision.degraded,
+                    shadow: decision.shadow,
+                    enforced: decision.enforced,
+                    would_allow: decision.would_allow,
+                    retry_after_secs: decision.retry_after_secs(),
+                },
             );
-            insert_header(
-                &mut out_headers,
-                &HEADER_GOVERNOR_DEGRADED,
-                if decision.degraded { "true" } else { "false" },
-            );
-
-            if !decision.allowed {
-                insert_header(
-                    &mut out_headers,
-                    &RETRY_AFTER,
-                    &decision.retry_after_secs().to_string(),
-                );
-            }
 
             (status, out_headers, Json(decision)).into_response()
         }
         Err(err) => quota_error_response(&err),
+    }
+}
+
+pub async fn acquire_lease(
+    State(state): State<AppState>,
+    Json(payload): Json<AcquireLeaseRequest>,
+) -> Response {
+    match state.quota.acquire_lease(payload).await {
+        Ok(decision) => {
+            let status = if decision.shadow || decision.acquired {
+                StatusCode::OK
+            } else if decision.source == DecisionSource::FailClosed {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            };
+
+            let mut out_headers = HeaderMap::new();
+            insert_header(
+                &mut out_headers,
+                &HEADER_CONCURRENCY_LIMIT,
+                &decision.max_concurrency.to_string(),
+            );
+            insert_header(
+                &mut out_headers,
+                &HEADER_CONCURRENCY_INFLIGHT,
+                &decision.in_flight.to_string(),
+            );
+            insert_header(
+                &mut out_headers,
+                &HEADER_CONCURRENCY_REMAINING,
+                &decision.remaining.to_string(),
+            );
+            if let Some(ref lease_id) = decision.lease_id {
+                insert_header(&mut out_headers, &HEADER_LEASE_ID, lease_id);
+            }
+            if let Some(expires_at_ms) = decision.expires_at_ms {
+                insert_header(
+                    &mut out_headers,
+                    &HEADER_LEASE_EXPIRES_AT,
+                    &expires_at_ms.to_string(),
+                );
+            }
+            attach_governor_headers(
+                &mut out_headers,
+                GovernorHeaderMeta {
+                    source: decision.source,
+                    degraded: decision.degraded,
+                    shadow: decision.shadow,
+                    enforced: decision.enforced,
+                    would_allow: decision.would_acquire,
+                    retry_after_secs: decision.retry_after_secs(),
+                },
+            );
+
+            (status, out_headers, Json(decision)).into_response()
+        }
+        Err(err) => quota_error_response(&err),
+    }
+}
+
+pub async fn release_lease(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.quota.release_lease(&id).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => quota_error_response(&err),
+    }
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy)]
+struct GovernorHeaderMeta {
+    source: DecisionSource,
+    degraded: bool,
+    shadow: bool,
+    enforced: bool,
+    would_allow: bool,
+    retry_after_secs: u64,
+}
+
+fn attach_governor_headers(headers: &mut HeaderMap, meta: GovernorHeaderMeta) {
+    insert_header(headers, &HEADER_GOVERNOR_SOURCE, &meta.source.to_string());
+    insert_header(
+        headers,
+        &HEADER_GOVERNOR_DEGRADED,
+        if meta.degraded { "true" } else { "false" },
+    );
+    insert_header(
+        headers,
+        &HEADER_GOVERNOR_SHADOW,
+        if meta.shadow { "true" } else { "false" },
+    );
+    insert_header(
+        headers,
+        &HEADER_GOVERNOR_ENFORCED,
+        if meta.enforced { "true" } else { "false" },
+    );
+    insert_header(
+        headers,
+        &HEADER_GOVERNOR_WOULD_ALLOW,
+        if meta.would_allow { "true" } else { "false" },
+    );
+
+    if !meta.would_allow {
+        if meta.shadow {
+            insert_header(
+                headers,
+                &HEADER_GOVERNOR_WOULD_RETRY_AFTER,
+                &meta.retry_after_secs.to_string(),
+            );
+        } else {
+            insert_header(headers, &RETRY_AFTER, &meta.retry_after_secs.to_string());
+        }
     }
 }
 
@@ -158,6 +279,24 @@ fn quota_error_response(err: &QuotaError) -> Response {
                 error: "rule_not_found".to_owned(),
                 message: err.to_string(),
                 details: Some(json!({ "rule_id": rule_id })),
+            }),
+        )
+            .into_response(),
+        QuotaError::LeaseNotFound(lease_id) => (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorResponse {
+                error: "lease_not_found".to_owned(),
+                message: err.to_string(),
+                details: Some(json!({ "lease_id": lease_id })),
+            }),
+        )
+            .into_response(),
+        QuotaError::BackendUnavailable(reason) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiErrorResponse {
+                error: "backend_unavailable".to_owned(),
+                message: err.to_string(),
+                details: Some(json!({ "reason": reason })),
             }),
         )
             .into_response(),

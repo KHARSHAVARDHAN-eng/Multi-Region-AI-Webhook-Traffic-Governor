@@ -90,33 +90,26 @@ async fn redis_lua_evalsha_reloads_after_script_flush() {
     let backend = RedisQuotaBackend::new(probe, prefix, Duration::from_secs(2));
     assert_eq!(backend.noscript_reloads(), 0);
 
-    let tb_rule = RuleRecord::from_spec(
-        RuleSpec {
-            id: "evalsha-tb".to_owned(),
-            algorithm: QuotaAlgorithm::TokenBucket {
-                capacity: 5,
-                refill_tokens: 1,
-                refill_interval_ms: 1_000,
-            },
-            failure_mode: Some(FailureMode::FailClosed),
-            description: None,
+    let mut tb_spec = RuleSpec::simple(
+        "evalsha-tb",
+        QuotaAlgorithm::TokenBucket {
+            capacity: 5,
+            refill_tokens: 1,
+            refill_interval_ms: 1_000,
         },
-        FailureMode::FailClosed,
-        0,
     );
-    let sw_rule = RuleRecord::from_spec(
-        RuleSpec {
-            id: "evalsha-sw".to_owned(),
-            algorithm: QuotaAlgorithm::SlidingWindow {
-                limit: 5,
-                window_ms: 1_000,
-            },
-            failure_mode: Some(FailureMode::FailClosed),
-            description: None,
+    tb_spec.failure_mode = Some(FailureMode::FailClosed);
+    let tb_rule = RuleRecord::from_spec(tb_spec, FailureMode::FailClosed, 0);
+
+    let mut sw_spec = RuleSpec::simple(
+        "evalsha-sw",
+        QuotaAlgorithm::SlidingWindow {
+            limit: 5,
+            window_ms: 1_000,
         },
-        FailureMode::FailClosed,
-        0,
     );
+    sw_spec.failure_mode = Some(FailureMode::FailClosed);
+    let sw_rule = RuleRecord::from_spec(sw_spec, FailureMode::FailClosed, 0);
 
     // First call per script must trigger NOSCRIPT -> SCRIPT LOAD -> EVALSHA retry.
     let tb1 = backend
